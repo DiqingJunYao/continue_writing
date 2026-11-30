@@ -12,8 +12,6 @@ import {
 (() => {
   "use strict";
 
-  const PATH_KEY = "branchline-preferred-branches-v1";
-
   const emptyData = () => ({
     users: [],
     stories: [],
@@ -60,20 +58,8 @@ import {
     return normalized;
   }
 
-  function loadPreferredBranches() {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(PATH_KEY));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed
-        : {};
-    } catch {
-      return {};
-    }
-  }
-
   let data = emptyData();
   let session = { userId: null };
-  let preferredChildByParent = loadPreferredBranches();
   let pendingAuthAction = null;
   let activeCommentsStoryId = null;
   let replyTargetId = null;
@@ -103,14 +89,6 @@ import {
   const appDialog = document.getElementById("app-dialog");
   const commentsDialog = document.getElementById("comments-dialog");
   const toastRegion = document.getElementById("toast-region");
-
-  function savePreferredBranches() {
-    try {
-      localStorage.setItem(PATH_KEY, JSON.stringify(preferredChildByParent));
-    } catch {
-      // Branch selection still works for this visit when storage is blocked.
-    }
-  }
 
   function escapeHTML(value = "") {
     return String(value)
@@ -277,20 +255,24 @@ import {
     return storyHref(homeStoryId());
   }
 
-  function childrenOf(storyId, includeDrafts = false) {
-    return storyTreeEntries().filter(
-      (story) =>
-        story.parentId === storyId &&
-        (includeDrafts || story.status !== "draft"),
-    );
+  function compareVersions(left, right) {
+    const likes = right.likes - left.likes;
+    if (likes) return likes;
+    const creationTime = Date.parse(right.createdAt) - Date.parse(left.createdAt);
+    if (creationTime) return creationTime;
+    if (left.id === right.id) return 0;
+    return left.id < right.id ? 1 : -1;
+  }
+
+  function childrenOf(storyId) {
+    return storyTreeEntries()
+      .filter((story) => story.parentId === storyId && story.status !== "draft")
+      .sort(compareVersions);
   }
 
   function siblingsOf(story) {
     if (!story.parentId) return [story];
-    return storyTreeEntries().filter(
-      (candidate) =>
-        candidate.parentId === story.parentId && candidate.status !== "draft",
-    );
+    return childrenOf(story.parentId);
   }
 
   function getAncestors(story) {
@@ -501,13 +483,15 @@ import {
       if (revision !== refreshRevision) return false;
       const nextData = normalizeBootstrap(payload);
       const oldContext = storyContext;
-      const activeStoryId = getRoute().storyId;
+      const route = getRoute();
+      const activeStoryId = storyContextId(route);
       const refreshContext = oldContext?.data && oldContext.storyId === activeStoryId
-        && !nextData.stories.some((story) => story.id === activeStoryId);
+        && needsStoryContext(route, activeStoryId, nextData);
       const focused = refreshContext ? await fetchStoryContext(activeStoryId) : null;
       if (revision !== refreshRevision) return false;
       setSession(payload.currentUser?.id || null);
-      if (getRoute().storyId === activeStoryId) storyContext = focused;
+      if (storyContextId(getRoute()) === activeStoryId) storyContext = focused;
+      if (storyContext) storyContext.tree = null;
       const cachedComments = data.comments;
       const cachedUsers = data.users;
       const activeStoryIds = new Set(
@@ -829,17 +813,29 @@ import {
     storyContext = view;
     await fetchStoryContext(storyId, view);
     const route = getRoute();
-    if (storyContext === view && route.storyId === storyId) renderApp();
+    if (storyContext === view && storyContextId(route) === storyId) renderApp();
+  }
+
+  function storyContextId(route) {
+    return route.storyId || (route.name === "reader" && data.truncated ? homeStoryId() : null);
+  }
+
+  function needsStoryContext(route, storyId, snapshot = data) {
+    if (!storyId) return false;
+    const story = snapshot.stories.find((entry) => entry.id === storyId);
+    return !story || (route.name === "reader" && snapshot.truncated && story.status !== "draft");
   }
 
   function ensureStoryContext(route) {
-    if (!route.storyId || data.stories.some((story) => story.id === route.storyId)) {
+    const storyId = storyContextId(route);
+    if (!needsStoryContext(route, storyId)) {
       storyContext = null;
       return true;
     }
-    if (storyContext?.storyId !== route.storyId) void loadStoryContext(route.storyId);
+    if (storyContext?.storyId !== storyId) void loadStoryContext(storyId);
     if (storyContext?.data) return true;
     if (storyContext?.error) {
+      if (data.stories.some((story) => story.id === storyId)) return true;
       main.innerHTML = `<div class="empty-state"><h1>Chapter unavailable</h1>
         <p>${escapeHTML(backendMessage(storyContext.error))}</p>
         <a href="${homeHref()}" class="button button-secondary">Explore stories</a></div>`;
@@ -937,7 +933,7 @@ import {
       `;
     }
 
-    const selectedId = preferredChildByParent[story.id] || children[0].id;
+    const selectedId = children[0].id;
     return `
       <div class="rail-card branch-map">
         <div class="branch-map-header">
@@ -951,7 +947,7 @@ import {
             <li class="mini-branch-item mini-branch-button profile-link-card ${child.id === selectedId ? "selected" : ""}">
               <span class="mini-branch-dot"></span>
               <div class="mini-branch-copy">
-                <strong><button class="profile-link-card-control" type="button" data-select-child="${child.id}" data-parent-id="${story.id}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
+                <strong><button class="profile-link-card-control" type="button" data-select-child="${child.id}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
                 <span>${child.status === "active" ? `${renderAuthorLink(child.authorId)} · ${child.likes} likes` : "Content unavailable · branch preserved"}</span>
               </div>
             </li>
@@ -1110,8 +1106,7 @@ import {
     }
     const parent = story.parentId ? storyById(story.parentId) : null;
     const children = childrenOf(story.id);
-    const selectedChildId = preferredChildByParent[story.id] || children[0]?.id;
-    const selectedChild = storyById(selectedChildId);
+    const selectedChild = children[0];
 
     main.innerHTML = `
       <div class="reader-page">
@@ -1219,18 +1214,9 @@ import {
       target = siblings[index + 1];
     if (direction === "up" && story.parentId)
       target = storyById(story.parentId);
-    if (direction === "down") {
-      const children = childrenOf(story.id);
-      const preferred = preferredChildByParent[story.id];
-      target =
-        children.find((item) => item.id === preferred) || children[0] || null;
-    }
+    if (direction === "down") target = childrenOf(story.id)[0];
 
     if (target) {
-      if (target.parentId) {
-        preferredChildByParent[target.parentId] = target.id;
-        savePreferredBranches();
-      }
       const card = document.getElementById("story-card");
       if (card) card.classList.add("is-transitioning");
       window.setTimeout(() => routeTo(`story/${target.id}`), 110);
@@ -1300,7 +1286,7 @@ import {
     const story = storyById(storyId);
     const children = childrenOf(storyId);
     if (!story || !children.length) return;
-    const selected = preferredChildByParent[storyId] || children[0].id;
+    const selected = children[0].id;
     openDialog({
       title: "Choose the next branch",
       subtitle:
@@ -1314,7 +1300,7 @@ import {
             <div class="branch-option profile-link-card ${child.id === selected ? "selected" : ""}">
               <span class="branch-number">${index + 1}</span>
               <div class="branch-option-copy">
-                <strong><button class="profile-link-card-control" type="button" data-choose-branch="${child.id}" data-parent-id="${storyId}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
+                <strong><button class="profile-link-card-control" type="button" data-choose-branch="${child.id}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
                 <span>${child.status === "active" ? `by ${renderAuthorLink(child.authorId)} · ${child.likes} likes · ${commentCount(child.id)} comments` : "Content unavailable · branch preserved"}</span>
               </div>
               ${icon("chevronRight")}
@@ -1325,13 +1311,6 @@ import {
       </div>`,
       wide: true,
     });
-  }
-
-  function selectAndOpenChild(parentId, childId) {
-    preferredChildByParent[parentId] = childId;
-    savePreferredBranches();
-    closeAppDialog();
-    routeTo(`story/${childId}`);
   }
 
   async function toggleStoryLike(storyId) {
@@ -2044,10 +2023,6 @@ import {
 
     const result = await runMutation("saveStory", payload);
     if (!result) return;
-    if (parentId && result.status === "active") {
-      preferredChildByParent[parentId] = result.storyId;
-      savePreferredBranches();
-    }
     if (result.status === "draft") {
       showToast(
         result.created ? "Draft saved to your profile." : "Draft updated.",
@@ -2363,13 +2338,6 @@ import {
     const wasDraft = story.status === "draft";
     const result = await runMutation("deleteStory", { storyId });
     if (!result) return;
-    if (result.hardDeleted) {
-      Object.entries(preferredChildByParent).forEach(([parentId, childId]) => {
-        if (parentId === storyId || childId === storyId)
-          delete preferredChildByParent[parentId];
-      });
-      savePreferredBranches();
-    }
     closeAppDialog();
     renderProfile();
     showToast(
@@ -2873,19 +2841,14 @@ import {
     const branchChoice = event.target.closest("[data-choose-branch]");
     if (branchChoice) {
       event.preventDefault();
-      selectAndOpenChild(
-        branchChoice.dataset.parentId,
-        branchChoice.dataset.chooseBranch,
-      );
+      closeAppDialog();
+      routeTo(`story/${branchChoice.dataset.chooseBranch}`);
       return;
     }
 
     const selectedChild = event.target.closest("[data-select-child]");
     if (selectedChild) {
       event.preventDefault();
-      preferredChildByParent[selectedChild.dataset.parentId] =
-        selectedChild.dataset.selectChild;
-      savePreferredBranches();
       routeTo(`story/${selectedChild.dataset.selectChild}`);
       return;
     }

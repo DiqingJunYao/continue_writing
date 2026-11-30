@@ -131,6 +131,32 @@ test("public chapter lists page by creation time beyond the reader snapshot", { 
   assert.equal((await request("getStoryContext", { storyId: draft.id })).statusCode, 404);
 });
 
+test("large branch neighborhoods select the most liked and newest versions before the cutoff", { skip }, async (t) => {
+  const { users: [author, reader], action } = await fixtures(t);
+  const parentId = `${author.id}-parent`;
+  const versionIds = Array.from({ length: 102 }, (_, index) => `${author.id}-version-${index}`);
+  await writeTransaction(pool, async (db) => {
+    await rows(db, `
+      INSERT INTO stories (id, rootId, level, authorId, status, title, deck, genre, body)
+      VALUES (?, ?, 0, ?, 'active', 'Ranking test parent', '', 'Fantasy', 'Fixture body')`,
+    [parentId, parentId, author.id]);
+    await rows(db, `
+      INSERT INTO stories (id, parentId, rootId, level, authorId, status, title, deck, genre, body, createdAt)
+      VALUES ${versionIds.map(() => "(?, ?, ?, 1, ?, 'active', 'Ranking test version', '', 'Fantasy', 'Fixture body', ?)").join(", ")}`,
+    versionIds.flatMap((id, index) => [id, parentId, parentId, author.id, `2000-01-01 15:00:00.${String(index).padStart(3, "0")}`]));
+    await rows(db, "INSERT INTO storyLikes (storyId, userId) VALUES (?, ?)", [versionIds[0], reader.id]);
+  });
+
+  const expectedIds = new Set([versionIds[0], ...versionIds.slice(3)]);
+  for (const storyId of [parentId, versionIds.at(-1)]) {
+    const context = await action("getStoryContext", { storyId });
+    const versions = context.stories.filter((story) => story.parentId === parentId);
+    assert.equal(versions.length, expectedIds.size, `ranked version count for ${storyId}`);
+    assert.deepEqual(new Set(versions.map((story) => story.id)), expectedIds);
+    assert.equal(Number(versions.find((story) => story.id === versionIds[0]).likes), 1);
+  }
+});
+
 test("follows notify only the recipient, resist repeats, and disappear when the reader erases their account", { skip }, async (t) => {
   const { users: [author, reader, other], request, action } = await fixtures(t);
   const target = { userId: author.id, following: true };

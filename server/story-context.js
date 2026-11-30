@@ -7,30 +7,40 @@ export async function getStoryContext(db, viewer, data) {
   const storyId = cleanId(data.storyId, "Chapter ID");
   const uid = viewer?.id ?? null;
   const chapters = await rows(db, `
-    WITH RECURSIVE lineage AS (
+    WITH RECURSIVE anchor AS (
       SELECT id, parentId, level FROM stories WHERE id = ? AND status <> 'draft'
+    ),
+    lineage AS (
+      SELECT id, parentId, level FROM anchor
       UNION ALL
       SELECT p.id, p.parentId, p.level
       FROM stories p JOIN lineage child ON child.parentId = p.id
       WHERE p.status <> 'draft' AND p.level < child.level
     ),
-    neighbors AS (
-      (SELECT s.id FROM stories s JOIN lineage anchor ON anchor.id = ?
-        WHERE s.parentId = anchor.id AND s.status <> 'draft'
-        ORDER BY s.createdAt, s.id LIMIT 100)
-      UNION DISTINCT
-      (SELECT s.id FROM stories s JOIN lineage anchor ON anchor.id = ?
-        WHERE s.parentId = anchor.parentId AND s.status <> 'draft'
-        ORDER BY s.createdAt, s.id LIMIT 100)
+    rankedChildren AS (
+      SELECT s.id FROM stories s JOIN anchor ON s.parentId = anchor.id
+      WHERE s.status <> 'draft'
+      ORDER BY (SELECT COUNT(*) FROM storyLikes l WHERE l.storyId = s.id) DESC, s.createdAt DESC, s.id DESC
+      LIMIT 100
     ),
-    context AS (SELECT id FROM lineage UNION DISTINCT SELECT id FROM neighbors)
+    rankedSiblings AS (
+      SELECT s.id FROM stories s JOIN anchor ON s.parentId = anchor.parentId
+      WHERE s.status <> 'draft'
+      ORDER BY (SELECT COUNT(*) FROM storyLikes l WHERE l.storyId = s.id) DESC, s.createdAt DESC, s.id DESC
+      LIMIT 100
+    ),
+    context AS (
+      SELECT id FROM lineage
+      UNION DISTINCT SELECT id FROM rankedChildren
+      UNION DISTINCT SELECT id FROM rankedSiblings
+    )
     SELECT s.*,
       (SELECT COUNT(*) FROM storyLikes WHERE storyId = s.id) AS likes,
       (SELECT COUNT(*) FROM comments WHERE storyId = s.id AND status = 'active') AS commentCount,
       EXISTS(SELECT 1 FROM storyLikes WHERE storyId = s.id AND userId = ?) AS liked,
       EXISTS(SELECT 1 FROM reports WHERE storyId = s.id AND userId = ?) AS reported
     FROM context JOIN stories s ON s.id = context.id
-    ORDER BY s.createdAt, s.id`, [storyId, storyId, storyId, uid, uid]);
+    ORDER BY s.createdAt, s.id`, [storyId, uid, uid]);
   if (!chapters.some((chapter) => chapter.id === storyId)) {
     throw new AppError("not-found", "Chapter was not found.");
   }

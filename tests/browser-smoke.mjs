@@ -54,6 +54,74 @@ async function assertNoSeriousAccessibilityViolations(label) {
   assert.deepEqual(violations, [], `${label}: ${JSON.stringify(violations)}`);
 }
 
+async function assertVersionRanking() {
+  const parentId = "seed_house";
+  const favorite = { id: randomUUID(), title: "Community favorite", createdAt: "2020-01-01", updatedAt: "2020-01-01" };
+  const newestTie = { id: randomUUID(), title: "Newer tied version", createdAt: "2020-03-01", updatedAt: "2020-03-01" };
+  const olderTie = { id: randomUUID(), title: "Older tied version", createdAt: "2020-02-01", updatedAt: "2020-04-01" };
+  const ranked = [favorite, newestTie, olderTie];
+
+  await writeTransaction(pool, async (db) => {
+    for (const chapter of [olderTie, newestTie, favorite]) {
+      await rows(db, `
+        INSERT INTO stories (id, parentId, rootId, level, authorId, status, title, deck, genre, body, createdAt, updatedAt)
+        VALUES (?, ?, ?, 1, 'demo_imani', 'active', ?, '', 'Fantasy', 'A short variation for the reader test.', ?, ?)`,
+      [chapter.id, parentId, parentId, chapter.title, chapter.createdAt, chapter.updatedAt]);
+    }
+    await rows(db, "INSERT INTO storyLikes (storyId, userId) VALUES (?, 'demo_nora'), (?, 'demo_jules'), (?, 'demo_nora'), (?, 'demo_nora')", [favorite.id, favorite.id, newestTie.id, olderTie.id]);
+  });
+
+  let context;
+  try {
+    context = await browser.newContext({ reducedMotion: "reduce" });
+    const reader = await context.newPage();
+    await reader.addInitScript(({ parentId, olderId }) => {
+      localStorage.setItem("branchline-preferred-branches-v1", JSON.stringify({ [parentId]: olderId }));
+    }, { parentId, olderId: olderTie.id });
+    await reader.goto(`${origin}/#story/${parentId}`);
+
+    const orderedTitles = ranked.map(({ title }) => title);
+    const sidebar = reader.locator(".mini-branch-list [data-select-child]");
+    await sidebar.first().waitFor();
+    assert.deepEqual(await sidebar.allTextContents(), orderedTitles, "sidebar ranks by likes, then by creation time");
+    await reader.locator('[data-action="pick-branch"]').click();
+    const picker = reader.locator(".branch-picker-list [data-choose-branch]");
+    await picker.first().waitFor();
+    assert.deepEqual(await picker.allTextContents(), orderedTitles, "picker follows the sidebar order");
+    await reader.keyboard.press("Escape");
+
+    await reader.locator("#story-card").focus();
+    await reader.keyboard.press("ArrowDown");
+    await reader.waitForURL(`**/#story/${favorite.id}`);
+    await reader.locator(".version-text").filter({ hasText: "Version 1 of 3" }).waitFor();
+    assert.equal(await reader.locator('[data-story-nav="left"]').isDisabled(), true);
+
+    for (const chapter of [newestTie, olderTie]) {
+      await reader.locator('[data-story-nav="right"]').click();
+      await reader.waitForURL(`**/#story/${chapter.id}`);
+      await reader.locator("#story-title").filter({ hasText: chapter.title }).waitFor();
+    }
+    assert.equal(await reader.locator('[data-story-nav="right"]').isDisabled(), true);
+    await reader.locator('[data-story-nav="left"]').click();
+    await reader.waitForURL(`**/#story/${newestTie.id}`);
+    await reader.locator(".version-text").filter({ hasText: "Version 2 of 3" }).waitFor();
+
+    await reader.route("**/api/actions/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      payload.result.stories = payload.result.stories.filter((story) => story.id !== favorite.id);
+      payload.result.truncated = true;
+      await route.fulfill({ response, json: payload });
+    });
+    await reader.goto(`${origin}/?limited=1#story/${parentId}`);
+    await sidebar.first().filter({ hasText: favorite.title }).waitFor();
+    assert.deepEqual(await sidebar.allTextContents(), orderedTitles, "the ranked branch includes versions outside the initial reader snapshot");
+  } finally {
+    await writeTransaction(pool, (db) => rows(db, "DELETE FROM stories WHERE id IN (?, ?, ?)", ranked.map(({ id }) => id)));
+    await context?.close();
+  }
+}
+
 try {
   await migrate(pool);
   schemaReady = true;
@@ -81,6 +149,7 @@ try {
     if (failure === "net::ERR_ABORTED" && request.isNavigationRequest()) return;
     browserErrors.push(`request: ${request.url()} (${failure})`);
   });
+  await assertVersionRanking();
   await page.goto(`${origin}/#story/seed_lightkeeper`, { waitUntil: "networkidle" });
   await page.locator("#story-card").waitFor({ state: "visible", timeout: 20_000 });
 
