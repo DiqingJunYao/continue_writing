@@ -27,6 +27,26 @@ Create a **Web application** OAuth client in Google Cloud. For local testing wit
 
 Configure Facebook Login in the Meta app dashboard and add the full HTTPS callback to **Valid OAuth Redirect URIs**. Complete the app's launch settings, including its privacy and data-deletion information, before enabling Facebook Login for the public. [Meta's Facebook Login guide](https://developers.facebook.com/documentation/facebook-login/guides/advanced/manual-flow)
 
+## Email sign-in
+
+Choose **Sign up** to create an account or **Sign in** to return to an existing one. Both send a one-time link that expires after 15 minutes. Branchline creates a new account only after the reader confirms their sign-up link in the browser that requested it. The email form stays visible and shows its availability when delivery is unconfigured.
+
+Set these variables in your private `.env` or hosting environment.
+
+```dotenv
+SMTP_URL=smtps://SMTP_USER:SMTP_PASSWORD@smtp.example.com:465
+EMAIL_FROM=Branchline <sign-in@example.com>
+EMAIL_LINK_SECRET=YOUR_GENERATED_KEY
+```
+
+Use a sender address approved by your mail provider. Percent-encode special characters in the SMTP username and password. Use `smtps://` for implicit TLS or `smtp://` with your provider's STARTTLS port. Generate the link key with the command below and keep it consistent across server instances. [Nodemailer SMTP transport](https://nodemailer.com/smtp/)
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+```
+
+Restart with `make start` to create the email authentication tables and load the settings. For a hosted server, run `npm run migrate` before restarting.
+
 ## Administrator
 
 Have the intended administrator sign in once. Obtain the `user.uid` from `/api/session` while signed in with that account, then run this command on the server.

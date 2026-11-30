@@ -1,7 +1,9 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import * as oidc from "openid-client";
 import { one, rows, writeTransaction } from "./db.js";
-import { AppError, cleanProfileInput } from "./model.js";
+import { registerEmailAuth } from "./email-auth.js";
+import { configureEmailAuth } from "./email-delivery.js";
+import { AppError, cleanProfileInput, requireRecentAuth } from "./model.js";
 
 const FLOW_SECONDS = 600;
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
@@ -45,6 +47,35 @@ export async function loadSession(db, request, secureCookies) {
   `, [tokenHash]);
   if (!user) return null;
   return { ...user, isAdmin: Boolean(user.isAdmin) };
+}
+
+function clientSession(user) {
+  if (!user) return null;
+  let recentAuth = true;
+  try {
+    requireRecentAuth(user);
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+    recentAuth = false;
+  }
+  return {
+    uid: user.id, displayName: user.name, photoURL: user.avatarUrl, provider: user.provider, recentAuth,
+  };
+}
+
+async function createSession(db, userId, provider) {
+  const token = randomToken();
+  await rows(db, `
+    INSERT INTO sessions (tokenHash, userId, provider, authAt, expiresAt)
+    VALUES (?, ?, ?, UTC_TIMESTAMP(3), TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3)))
+  `, [hash(token), userId, provider, SESSION_SECONDS]);
+  return token;
+}
+
+function setSessionCookie(reply, token, secure) {
+  reply.setCookie(cookieName("session", secure), token, {
+    ...cookieOptions(secure), maxAge: SESSION_SECONDS,
+  });
 }
 
 function googleProvider(clientId, clientSecret) {
@@ -198,7 +229,7 @@ function identitySubject(identity) {
   return subject;
 }
 
-async function createUser(db, provider, subject, identity) {
+async function createProfile(db, identity) {
   const name = typeof identity.name === "string" ? identity.name.trim().slice(0, 80) : "";
   const picture = typeof identity.picture === "string" ? identity.picture : "";
   const profile = cleanProfileInput({}, { name, picture });
@@ -207,20 +238,48 @@ async function createUser(db, provider, subject, identity) {
     INSERT INTO users (id, name, handle, initials, tone, bio, avatarUrl)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `, [userId, profile.name, profile.handle, profile.initials, profile.tone, profile.bio, profile.avatarUrl]);
+  return userId;
+}
+
+async function createUser(db, provider, subject, identity) {
+  const userId = await createProfile(db, identity);
   await rows(db, "INSERT INTO oauthAccounts (provider, subject, userId) VALUES (?, ?, ?)", [provider, subject, userId]);
   return userId;
 }
 
-export function registerAuth(app, { pool, origin, secureCookies, env = process.env, providers = configuredProviders(env) }) {
+export function registerAuth(app, {
+  pool, origin, secureCookies, env = process.env,
+  providers = configuredProviders(env), emailAuth = configureEmailAuth(env),
+}) {
   const enabled = ["google", "facebook"].filter((provider) => providers[provider]);
+  const activeProviders = emailAuth ? [...enabled, "email"] : enabled;
   const redirectUri = (provider) => `${origin}/api/auth/${provider}/callback`;
+
+  if (emailAuth) {
+    registerEmailAuth(app, {
+      ...emailAuth, pool, origin,
+      challengeCookie: {
+        name: cookieName("email-link", secureCookies),
+        options: cookieOptions(secureCookies),
+        hash: (request) => cookieHash(request, "email-link", secureCookies),
+      },
+      session: {
+        read: (db, request) => loadSession(db, request, secureCookies),
+        hash: (request) => cookieHash(request, "session", secureCookies),
+        create: createSession,
+        receive: (reply, token) => setSessionCookie(reply, token, secureCookies),
+        present: clientSession,
+        createProfile,
+      },
+    });
+  }
 
   app.get("/api/session", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     const user = await loadSession(pool, request, secureCookies);
     return {
-      providers: enabled,
-      user: user ? { uid: user.id, displayName: user.name, photoURL: user.avatarUrl, provider: user.provider } : null,
+      providers: activeProviders,
+      user: clientSession(user),
     };
   });
 
@@ -327,8 +386,7 @@ export function registerAuth(app, { pool, origin, secureCookies, env = process.e
         mode: flow.mode,
       });
       const subject = identitySubject(identity);
-      const sessionToken = randomToken();
-      await writeTransaction(pool, async (db) => {
+      const sessionToken = await writeTransaction(pool, async (db) => {
         const current = await loadSession(db, request, secureCookies);
         const account = await one(db, "SELECT userId FROM oauthAccounts WHERE provider = ? AND subject = ?", [provider, subject]);
         let userId = account?.userId;
@@ -341,14 +399,9 @@ export function registerAuth(app, { pool, origin, secureCookies, env = process.e
           if (current) throw new AppError("failed-precondition", "You are already signed in. Sign out to switch accounts.");
           userId ??= await createUser(db, provider, subject, identity);
         }
-        await rows(db, `
-          INSERT INTO sessions (tokenHash, userId, provider, authAt, expiresAt)
-          VALUES (?, ?, ?, UTC_TIMESTAMP(3), TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3)))
-        `, [hash(sessionToken), userId, provider, SESSION_SECONDS]);
+        return createSession(db, userId, provider);
       });
-      reply.setCookie(cookieName("session", secureCookies), sessionToken, {
-        ...cookieOptions(secureCookies), maxAge: SESSION_SECONDS,
-      });
+      setSessionCookie(reply, sessionToken, secureCookies);
       return popupResult(reply, origin, true);
     } catch (error) {
       if (error instanceof AppError) return popupResult(reply, origin, false, error.message);

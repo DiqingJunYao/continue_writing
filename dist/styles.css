@@ -1561,13 +1561,6 @@ p {
   height: 31px;
 }
 
-.auth-intro h2 {
-  margin: 0 0 8px;
-  font-family: var(--serif);
-  font-size: 1.9rem;
-  letter-spacing: -.04em;
-}
-
 .auth-intro p {
   max-width: 390px;
   margin: 0 auto 22px;
@@ -1578,6 +1571,24 @@ p {
 .oauth-stack {
   display: grid;
   gap: 10px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.email-sign-in-form {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 18px;
+  text-align: left;
+}
+
+.email-sign-in-form .button {
+  margin-top: 6px;
+}
+
+.email-sign-in-form .email-sign-in-help,
+.email-sign-in-form .email-sign-in-status {
+  margin: 0;
 }
 
 .oauth-button {
@@ -1626,10 +1637,14 @@ p {
   color: var(--soft-muted);
 }
 
-.auth-terms {
-  margin: 17px auto 0 !important;
-  color: var(--soft-muted) !important;
-  font-size: .875rem !important;
+.auth-intro .auth-mode-switch {
+  margin: 16px auto 0;
+}
+
+.auth-mode-switch .text-button {
+  padding-inline: 8px;
+  font-size: inherit;
+  text-decoration: underline;
 }
 
 .comments-drawer {
@@ -3469,6 +3484,11 @@ p {
   .action-button svg {
     flex: 0 0 20px;
   }
+}
+
+@media (max-width: 360px) {
+  .guest-header .header-nav { display: none; }
+  .guest-header .header-actions { margin-left: auto; }
 }
 
 .author-profile-link {

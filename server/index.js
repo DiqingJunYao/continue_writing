@@ -23,7 +23,7 @@ const statusByCode = {
   unavailable: 503,
 };
 
-export async function buildApp({ pool, env = process.env, providers, logger = false }) {
+export async function buildApp({ pool, env = process.env, providers, emailAuth, logger = false }) {
   const publicUrl = new URL(env.PUBLIC_ORIGIN || "http://localhost:4173");
   const origin = publicUrl.origin;
   const secureCookies = publicUrl.protocol === "https:";
@@ -81,7 +81,7 @@ export async function buildApp({ pool, env = process.env, providers, logger = fa
   });
   await app.register(cookie);
   await app.register(rateLimit, { max: 180, timeWindow: "1 minute" });
-  await registerAuth(app, { pool, origin, secureCookies, env, providers });
+  await registerAuth(app, { pool, origin, secureCookies, env, providers, emailAuth });
 
   app.get("/healthz", async (_request, reply) => {
     try {

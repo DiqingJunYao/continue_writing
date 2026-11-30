@@ -18,8 +18,14 @@ async function main() {
     } else {
       const uid = cleanId(argument, "User ID");
       await writeTransaction(pool, async (db) => {
-        if (!await one(db, "SELECT 1 AS linked FROM oauthAccounts WHERE userId = ? LIMIT 1", [uid])) {
-          throw new Error("Choose a user who has already signed in with Google or Facebook.");
+        const identity = await one(db, `
+          SELECT 1 AS linked FROM oauthAccounts WHERE userId = ?
+          UNION ALL
+          SELECT 1 AS linked FROM emailAccounts WHERE userId = ?
+          LIMIT 1
+        `, [uid, uid]);
+        if (!identity) {
+          throw new Error("Choose a user who has already signed in to Branchline.");
         }
         await rows(db, "UPDATE app_state SET adminId = ? WHERE id = 1", [uid]);
       });

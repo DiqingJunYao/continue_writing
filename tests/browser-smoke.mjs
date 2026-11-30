@@ -14,6 +14,8 @@ const pool = createPool({ DATABASE_URL: databaseUrl });
 const port = Number(process.env.TEST_PORT || 4179);
 const origin = `http://127.0.0.1:${port}`;
 const subject = randomUUID();
+const emailAddress = `writer-${subject}@example.test`;
+const verificationMail = [];
 const providerForTest = (name) => ({
   start({ redirectUri, state }) {
     const callback = new URL(redirectUri);
@@ -122,6 +124,87 @@ async function assertVersionRanking() {
   }
 }
 
+async function assertEmailSignIn() {
+  await page.goto(`${origin}/#story`, { waitUntil: "networkidle" });
+  await page.locator('header [data-action="sign-up"]').click();
+  await page.getByRole("heading", { name: "Sign up for Branchline" }).waitFor();
+  const form = page.locator("#email-sign-in-form");
+  await form.locator('[name="email"]').fill(emailAddress);
+  await form.locator('[name="displayName"]').fill("Browser Email Writer");
+  await assertNoSeriousAccessibilityViolations("email sign-up dialog");
+  await form.getByRole("button", { name: "Send verification link" }).click();
+  await form.getByRole("status").filter({ hasText: /check your email/i }).waitFor();
+  const message = verificationMail.at(-1);
+  assert.equal(message?.email, emailAddress);
+  assert.equal(message.mode, "signup");
+  const emailAccount = () => one(pool, "SELECT userId FROM emailAccounts WHERE email = ?", [emailAddress]);
+  assert.equal(await emailAccount(), null, "sending the link must not create an email account");
+
+  await page.goto(message.url);
+  const confirm = page.getByRole("button", { name: "Verify email and continue" });
+  await confirm.waitFor();
+  assert.equal(await emailAccount(), null, "loading the verification page must not create an account");
+  await confirm.click();
+  await page.locator('header [data-action="user-menu"]').waitFor();
+  const verified = await emailAccount();
+  assert.ok(verified?.userId);
+  assert.doesNotMatch(page.url(), /#email-verify\//);
+
+  await signOutFromUi();
+  await page.locator('header [data-action="sign-in"]').click();
+  await form.getByRole("button", { name: "Send sign-in link" }).waitFor();
+  assert.equal(await form.locator('[name="displayName"]').count(), 0);
+  await form.locator('[name="email"]').fill(emailAddress);
+  await form.getByRole("button", { name: "Send sign-in link" }).click();
+  await form.getByRole("status").filter({ hasText: /check your email/i }).waitFor();
+  const returning = verificationMail.at(-1);
+  assert.equal(returning.mode, "signin");
+  await page.goto(returning.url);
+  await confirm.click();
+  await page.locator('header [data-action="user-menu"]').waitFor();
+  const session = await (await page.request.get(`${origin}/api/session`)).json();
+  assert.equal(session.user.uid, verified.userId);
+
+  await rows(pool, "UPDATE sessions SET authAt = TIMESTAMPADD(MINUTE, -10, UTC_TIMESTAMP(3)) WHERE userId = ?", [verified.userId]);
+  await page.locator('header a[href="#profile"]').click();
+  await page.locator('main [data-action="account-data"]').click();
+  await page.locator('#app-dialog [data-action="delete-account"]').click();
+  await page.getByText(/check your email/i).waitFor();
+  const confirmation = verificationMail.at(-1);
+  assert.equal(confirmation?.mode, "reauth");
+  await page.goto(confirmation.url);
+  await confirm.click();
+  await page.locator('main [data-action="account-data"]').waitFor();
+  await page.locator('main [data-action="account-data"]').click();
+  await page.locator('#app-dialog [data-action="delete-account"]').click();
+  await page.locator('header [data-action="sign-in"]').waitFor();
+  assert.equal(await emailAccount(), null, "account deletion removes the verified address");
+}
+
+async function assertEmailFormsWithoutDelivery() {
+  await page.route("**/api/session", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    payload.providers = payload.providers.filter((provider) => provider !== "email");
+    await route.fulfill({ response, json: payload });
+  });
+  await page.goto(`${origin}/?email-unavailable=1#story`, { waitUntil: "networkidle" });
+  await page.locator('header [data-action="sign-in"]').click();
+  const dialog = page.locator("#app-dialog[open]");
+  const form = dialog.locator("#email-sign-in-form");
+  await form.getByLabel("Email address").waitFor();
+  await dialog.getByText("Email delivery is currently unavailable.").waitFor();
+  assert.equal(await form.getByRole("button", { name: "Send sign-in link" }).isDisabled(), true);
+
+  await dialog.locator('[data-action="auth-switch"][data-mode="signup"]').click();
+  await dialog.getByRole("heading", { name: "Sign up for Branchline" }).waitFor();
+  await form.getByLabel("Email address").waitFor();
+  assert.equal(await form.getByRole("button", { name: "Send verification link" }).isDisabled(), true);
+
+  await dialog.locator('[data-action="auth-switch"][data-mode="signin"]').click();
+  await dialog.getByRole("heading", { name: "Sign in to Branchline" }).waitFor();
+}
+
 try {
   await migrate(pool);
   schemaReady = true;
@@ -130,6 +213,10 @@ try {
     pool,
     env: { PUBLIC_ORIGIN: origin },
     providers: { google: providerForTest("Google"), facebook: providerForTest("Facebook") },
+    emailAuth: {
+      key: Buffer.alloc(32, 44),
+      sendVerification: async (message) => { verificationMail.push(message); },
+    },
   });
   await server.listen({ port, host: "127.0.0.1" });
   browser = await chromium.launch({
@@ -314,9 +401,11 @@ try {
   await page.locator('header [data-action="sign-in"]').waitFor({ state: "visible", timeout: 20_000 });
   assert.equal(await one(pool, "SELECT userId FROM oauthAccounts WHERE provider = 'facebook' AND subject = ?", [subject]), null);
 
+  await assertEmailSignIn();
+
   await page.goto(`${origin}/#write/start`, { waitUntil: "networkidle" });
   await page.locator(".auth-wall").waitFor({ state: "visible" });
-  assert.match(await page.locator("main").textContent(), /Sign in with Google or Facebook/i);
+  assert.match(await page.locator("main").textContent(), /Sign in to Branchline/i);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${origin}/#story`, { waitUntil: "networkidle" });
@@ -327,6 +416,7 @@ try {
   }));
   assert(mobileLayout.scrollWidth <= mobileLayout.clientWidth + 1, `mobile page overflows: ${JSON.stringify(mobileLayout)}`);
   await assertNoSeriousAccessibilityViolations("mobile guest reader");
+  await assertEmailFormsWithoutDelivery();
 
   assert.deepEqual(browserErrors, [], browserErrors.join("\n"));
   console.log("Branchline Fastify/MySQL browser smoke passed");
@@ -341,6 +431,7 @@ try {
           await rows(db, "DELETE FROM stories WHERE authorId = ?", [userId]);
           await rows(db, "DELETE FROM users WHERE id = ?", [userId]);
         }
+        await rows(db, "DELETE u FROM users u JOIN emailAccounts e ON e.userId = u.id WHERE e.email = ?", [emailAddress]);
       });
     }
   } finally {

@@ -31,7 +31,7 @@ function requireRecentAuth(user, now = Date.now()) {
   ) {
     throw new AppError(
       "unauthenticated",
-      "Confirm your identity with Google or Facebook again before deleting your account.",
+      "Confirm your sign-in again before deleting your account.",
     );
   }
 }

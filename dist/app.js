@@ -2,11 +2,14 @@ import {
   BranchlineBackendError,
   callBackend,
   forgetSession,
+  isEmailSession,
   isProviderEnabled,
   reauthenticateSession,
   refreshSession,
+  requestEmailLink,
   signInWithProvider,
   signOutSession,
+  verifyEmailLink,
 } from "./backend-client.js";
 
 (() => {
@@ -61,6 +64,9 @@ import {
   let data = emptyData();
   let session = { userId: null };
   let pendingAuthAction = null;
+  let emailSignInReturn = null;
+  let emailVerificationToken = null;
+  let emailVerificationError = "";
   let activeCommentsStoryId = null;
   let replyTargetId = null;
   let inboxFilter = "all";
@@ -349,6 +355,7 @@ import {
     const raw = location.hash.replace(/^#\/?/, "");
     const parts = raw.split("/").filter(Boolean);
     if (!parts.length) return { name: "reader", storyId: null };
+    if (parts[0] === "email-verify") return { name: "email-verify" };
     if (parts[0] === "story")
       return { name: "reader", storyId: parts[1] || null };
     if (parts[0] === "write" && parts[1] === "continue")
@@ -372,12 +379,25 @@ import {
     }
   }
 
+  function captureEmailVerificationLink() {
+    const hash = location.hash;
+    if (hash === "#email-verify") return;
+    emailVerificationToken = null;
+    emailVerificationError = "";
+    const prefix = "#email-verify/";
+    if (!hash.startsWith(prefix)) return;
+    const token = hash.slice(prefix.length);
+    if (/^[A-Za-z0-9_.-]{1,2048}$/.test(token)) emailVerificationToken = token;
+    // Keep the credential out of rendered markup and the current history URL.
+    history.replaceState(null, "", "#email-verify");
+  }
+
   function renderHeader(route) {
     const user = currentUser();
     const unreadCount = user ? data.unreadCount : 0;
     const navIsActive = (name) => (route.name === name ? " active" : "");
     header.innerHTML = `
-      <div class="header-inner">
+      <div class="header-inner${user ? "" : " guest-header"}">
         <a class="brand" href="${homeHref()}" aria-label="Branchline home">
           <span class="brand-mark"><span class="brand-dot"></span></span>
           <span class="brand-name">Branchline</span>
@@ -400,7 +420,8 @@ import {
             <button class="avatar-button" type="button" data-action="user-menu" aria-label="Open account menu">${avatar(user, "sm")}</button>
           `
               : `
-            <button class="button button-primary" type="button" data-action="sign-in">Sign in</button>
+            <button class="button button-quiet" type="button" data-action="sign-in">Sign in</button>
+            <button class="button button-primary" type="button" data-action="sign-up">Sign up</button>
           `
           }
         </div>
@@ -670,24 +691,35 @@ import {
   }
 
   function openAuthModal(
-    reason = "Join the story to keep writing.",
+    reason = "",
     afterAuth = null,
+    { mode = "signin", email = "" } = {},
   ) {
     pendingAuthAction = afterAuth;
     const googleEnabled = isProviderEnabled("google");
     const facebookEnabled = isProviderEnabled("facebook");
-    const availabilityMessage =
-      googleEnabled || facebookEnabled
-        ? "Branchline creates a writing profile when you sign in."
-        : "Sign-in is currently unavailable. You can keep reading as a guest.";
+    const emailEnabled = isProviderEnabled("email");
+    const signingUp = mode === "signup";
+    const emailDisabled = emailEnabled ? "" : "disabled";
     openDialog({
-      title: "Sign in to Branchline",
+      title: signingUp ? "Sign up for Branchline" : "Sign in to Branchline",
       subtitle: reason,
+      onReady: (dialog) => dialog.querySelector(emailEnabled ? "#sign-in-email" : '[data-action="auth-switch"]')?.focus(),
       body: `
         <div class="auth-intro">
-          <div class="auth-mark">${icon("tree")}</div>
-          <h2>Your next chapter starts here.</h2>
-          <p>Readers are always welcome. Sign in with Google or Facebook to write, react, comment, and report.</p>
+          <form id="email-sign-in-form" class="email-sign-in-form" data-mode="${signingUp ? "signup" : "signin"}" aria-label="${signingUp ? "Sign up with email" : "Sign in with email"}" aria-describedby="email-help">
+            <label class="field-label" for="sign-in-email">Email address</label>
+            <input class="text-input" id="sign-in-email" name="email" type="email" autocomplete="email" maxlength="254" value="${escapeHTML(email)}" required ${emailDisabled}>
+            ${signingUp ? `
+              <label class="field-label" for="sign-in-name">Display name <span class="field-hint">Optional</span></label>
+              <input class="text-input" id="sign-in-name" name="displayName" autocomplete="nickname" maxlength="80" ${emailDisabled}>
+            ` : ""}
+            <p id="email-help" class="email-sign-in-help">${emailEnabled
+              ? signingUp ? "Verify your address to create your account." : "We’ll email you a one-time link to sign in."
+              : "Email delivery is currently unavailable."}</p>
+            <button class="button button-primary" type="submit" ${emailDisabled}>${signingUp ? "Send verification link" : "Send sign-in link"}</button>
+            <p class="email-sign-in-status" role="status"></p>
+          </form>
           <div class="oauth-stack">
             <button class="oauth-button" type="button" data-oauth="google" ${googleEnabled ? "" : "disabled"}>
               <span class="oauth-logo google">G</span><span>Continue with Google</span><span class="oauth-arrow">›</span>
@@ -696,7 +728,10 @@ import {
               <span class="oauth-logo facebook">f</span><span>Continue with Facebook</span><span class="oauth-arrow">›</span>
             </button>
           </div>
-          <p class="auth-terms">${availabilityMessage}</p>
+          <p class="auth-mode-switch">
+            ${signingUp ? "Already have an account?" : "New to Branchline?"}
+            <button class="text-button" type="button" data-action="auth-switch" data-mode="${signingUp ? "signin" : "signup"}">${signingUp ? "Sign in" : "Sign up"}</button>
+          </p>
         </div>
       `,
     });
@@ -746,6 +781,89 @@ import {
     }
   }
 
+  async function sendEmailSignIn(form) {
+    if (mutationInFlight || !isProviderEnabled("email")) return;
+    const button = form.querySelector('button[type="submit"]');
+    const status = form.querySelector('[role="status"]');
+    const fields = new FormData(form);
+    const route = getRoute().name === "email-verify" ? homeHref() : location.hash;
+    const afterAuth = pendingAuthAction;
+    mutationInFlight = true;
+    button.disabled = true;
+    status.textContent = "Sending your email…";
+    try {
+      await requestEmailLink({
+        mode: form.dataset.mode,
+        email: String(fields.get("email") || "").trim(),
+        displayName: String(fields.get("displayName") || "").trim(),
+      });
+      emailSignInReturn = { route, afterAuth };
+      status.textContent = "Check your email. Open the link within 15 minutes in this same browser.";
+    } catch (error) {
+      status.textContent = backendMessage(error, "The email could not be sent. Try again.");
+    } finally {
+      mutationInFlight = false;
+      button.disabled = false;
+    }
+  }
+
+  function renderEmailVerification() {
+    const hasToken = Boolean(emailVerificationToken);
+    main.innerHTML = `
+      <section class="auth-wall">
+        <div class="auth-wall-card">
+          <div class="auth-mark">${icon("lock")}</div>
+          <h1>Verify your email</h1>
+          <p>${hasToken ? "Confirm the link to finish signing in or verifying your account." : "Open the link from your email to verify your address."}</p>
+          ${emailVerificationError ? `<p role="alert">${escapeHTML(emailVerificationError)}</p>` : ""}
+          ${hasToken ? '<button class="button button-primary" type="button" data-action="verify-email">Verify email and continue</button>' : ""}
+          ${!hasToken || emailVerificationError ? '<button class="button button-secondary" type="button" data-action="sign-in">Get a new sign-in link</button> <button class="button button-secondary" type="button" data-action="sign-up">Sign up</button>' : ""}
+          <br><br>
+          <a class="back-link" href="${homeHref()}">${icon("chevronLeft")} Return to Branchline</a>
+        </div>
+      </section>
+    `;
+  }
+
+  async function confirmEmailVerification() {
+    const token = emailVerificationToken;
+    if (mutationInFlight || !token) return;
+    setMutationBusy(true);
+    try {
+      const verified = await verifyEmailLink(token);
+      const stillConfirming = emailVerificationToken === token && getRoute().name === "email-verify";
+      if (!stillConfirming) {
+        await refreshSession();
+        await refreshSharedData({ render: false });
+        renderHeader(getRoute());
+        return;
+      }
+      emailVerificationToken = null;
+      emailVerificationError = "";
+      const returning = emailSignInReturn;
+      const reauthenticated = verified.mode === "reauth";
+      emailSignInReturn = null;
+      pendingAuthAction = null;
+      history.replaceState(null, "", reauthenticated ? "#profile" : returning?.route || homeHref());
+      await bootBackend();
+      if (session.userId === verified.user?.uid) {
+        restoreSuspendedEditor();
+        showToast(reauthenticated
+          ? "Email verified. Return to Account data to continue deleting your account."
+          : "Email verified. You are signed in.");
+        if (!reauthenticated && returning?.afterAuth) {
+          window.setTimeout(returning.afterAuth, 80);
+        }
+      }
+    } catch (error) {
+      if (getRoute().name !== "email-verify" || emailVerificationToken !== token) return;
+      emailVerificationError = backendMessage(error, "This link could not be verified. Request another sign-in link.");
+      renderEmailVerification();
+    } finally {
+      setMutationBusy(false);
+    }
+  }
+
   function renderAuthWall(title, message) {
     main.innerHTML = `
       <section class="auth-wall">
@@ -753,7 +871,7 @@ import {
           <div class="auth-mark">${icon("lock")}</div>
           <h1>${escapeHTML(title)}</h1>
           <p>${escapeHTML(message)}</p>
-          <button class="button button-primary" type="button" data-action="sign-in-route">Sign in with Google or Facebook</button>
+          <button class="button button-primary" type="button" data-action="sign-in-route">${isProviderEnabled("email") ? "Sign in to Branchline" : "Sign in with Google or Facebook"}</button>
           <br><br>
           <a class="back-link" href="${homeHref()}">${icon("chevronLeft")} Keep reading as a guest</a>
         </div>
@@ -871,11 +989,14 @@ import {
       renderInbox();
     } else if (route.name === "admin") {
       renderAdmin();
+    } else if (route.name === "email-verify") {
+      renderEmailVerification();
     }
 
     document.title =
       route.name === "reader"
         ? "Branchline — Every story can become many"
+        : route.name === "email-verify" ? "Verify email — Branchline"
         : route.name === "author" ? "Writer profile — Branchline"
           : `${route.name.charAt(0).toUpperCase() + route.name.slice(1)} — Branchline`;
   }
@@ -2354,7 +2475,7 @@ import {
       body: `
         <p>Deleting your account removes the public content of every story you authored, all comments beneath those stories, and your profile information.</p>
         <p>Descendant stories written by other members remain available, connected through deleted placeholders.</p>
-        <p>You will confirm your identity with Google or Facebook before the deletion begins. This cannot be undone.</p>
+        <p>You may need to confirm your identity again. Account deletion is permanent.</p>
       `,
       actions: `
         <button class="button button-secondary" type="button" data-action="close-dialog">Cancel</button>
@@ -2370,7 +2491,23 @@ import {
     setMutationBusy(true);
     let result;
     try {
-      await reauthenticateSession(user.id);
+      if (isEmailSession(user.id)) {
+        const account = await refreshSession();
+        if (account?.uid !== user.id || account.provider !== "email") {
+          throw new BranchlineBackendError("unauthenticated", "Sign in again before deleting your account.");
+        }
+        if (!account.recentAuth) {
+          await requestEmailLink({ mode: "reauth" }, user.id);
+          openDialog({
+            title: "Check your email",
+            body: "<p>Open the verification link in this same browser within 15 minutes. After confirming your email, return to Account data to delete your account.</p>",
+          });
+          setMutationBusy(false);
+          return;
+        }
+      } else {
+        await reauthenticateSession(user.id);
+      }
       result = await callBackend(
         "deleteAccount",
         {},
@@ -2942,10 +3079,22 @@ import {
         event.preventDefault();
       switch (action) {
         case "sign-in":
-          openAuthModal("Sign in to write, react, comment, and report.");
+          openAuthModal();
+          break;
+        case "sign-up":
+          openAuthModal("", null, { mode: "signup" });
+          break;
+        case "auth-switch":
+          if (!mutationInFlight) {
+            const email = document.getElementById("sign-in-email")?.value;
+            openAuthModal("", pendingAuthAction, { mode: actionTarget.dataset.mode, email });
+          }
           break;
         case "sign-in-route":
           openAuthModal("Sign in to open this member page.");
+          break;
+        case "verify-email":
+          confirmEmailVerification();
           break;
         case "user-menu":
           openUserMenu();
@@ -3086,6 +3235,11 @@ import {
   });
 
   document.addEventListener("submit", (event) => {
+    if (event.target.id === "email-sign-in-form") {
+      event.preventDefault();
+      sendEmailSignIn(event.target);
+      return;
+    }
     if (event.target.id === "story-editor") {
       event.preventDefault();
       saveStoryFromEditor(false);
@@ -3227,6 +3381,7 @@ import {
   });
 
   window.addEventListener("hashchange", () => {
+    captureEmailVerificationLink();
     if (commentsDialog.open) closeComments();
     if (appDialog.open) closeAppDialog();
     if (getRoute().name === "inbox" && backendReady) void refreshInboxForVisit();
@@ -3242,5 +3397,6 @@ import {
   });
 
   if (!location.hash) history.replaceState(null, "", "#story");
+  captureEmailVerificationLink();
   bootBackend();
 })();

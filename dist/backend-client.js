@@ -1,4 +1,5 @@
-const providers = ["google", "facebook"];
+const oauthProviders = ["google", "facebook"];
+const providers = [...oauthProviders, "email"];
 const actions = new Set([
   "bootstrap",
   "getStoryComments",
@@ -66,7 +67,7 @@ export async function refreshSession() {
   account = session.user;
   const available = Array.isArray(session.providers)
     ? session.providers
-    : providers;
+    : oauthProviders;
   enabledProviders = providers.filter((provider) =>
     available.includes(provider),
   );
@@ -79,6 +80,29 @@ export function forgetSession() {
 
 export function isProviderEnabled(provider) {
   return enabledProviders.includes(provider);
+}
+
+export function isEmailSession(userId) {
+  return account?.uid === userId && account?.provider === "email";
+}
+
+export function requestEmailLink(payload, expectedUser) {
+  return request("/api/auth/email/start", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(expectedUser ? { "X-Branchline-User": expectedUser } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyEmailLink(token) {
+  return request("/api/auth/email/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
 }
 
 function waitForOAuth(popup) {
@@ -139,7 +163,7 @@ function waitForOAuth(popup) {
 }
 
 async function completeOAuth(provider, mode, expectedUser = null) {
-  if (!isProviderEnabled(provider)) {
+  if (!oauthProviders.includes(provider) || !isProviderEnabled(provider)) {
     throw new BranchlineBackendError(
       "auth/provider-unavailable",
       "This sign-in option is unavailable on this server.",
