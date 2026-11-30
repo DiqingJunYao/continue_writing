@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS stories (
   updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   INDEX (updatedAt, id),
   INDEX (authorId, status, updatedAt),
+  INDEX stories_author_published (authorId, status, createdAt, id),
   FOREIGN KEY (parentId) REFERENCES stories(id),
   FOREIGN KEY (authorId) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
@@ -123,13 +124,24 @@ CREATE TABLE IF NOT EXISTS reports (
   FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+CREATE TABLE IF NOT EXISTS userFollows (
+  followerId VARCHAR(128) NOT NULL,
+  followedId VARCHAR(128) NOT NULL,
+  createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (followerId, followedId),
+  INDEX (followedId, followerId),
+  CHECK (followerId <> followedId),
+  FOREIGN KEY (followerId) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (followedId) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS notifications (
   id VARCHAR(128) PRIMARY KEY,
   type VARCHAR(24) NOT NULL,
   actorId VARCHAR(128) NOT NULL,
   recipientId VARCHAR(128) NOT NULL,
-  storyId VARCHAR(128) NOT NULL,
-  targetStoryId VARCHAR(128) NOT NULL,
+  storyId VARCHAR(128),
+  targetStoryId VARCHAR(128),
   `quote` VARCHAR(180) NOT NULL,
   readAt DATETIME(3),
   createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),

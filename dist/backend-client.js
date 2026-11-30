@@ -2,6 +2,9 @@ const providers = ["google", "facebook"];
 const actions = new Set([
   "bootstrap",
   "getStoryComments",
+  "getStoryContext",
+  "getPublicProfile",
+  "setFollow",
   "ensureProfile",
   "saveStory",
   "toggleStoryLike",

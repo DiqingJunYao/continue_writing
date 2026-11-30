@@ -3,14 +3,15 @@ import Fastify from "fastify";
 import cookie from "@fastify/cookie";
 import rateLimit from "@fastify/rate-limit";
 import staticFiles from "@fastify/static";
-import { bootstrap, deleteAccount, ensureProfile } from "./account.js";
+import { bootstrap, deleteAccount, ensureProfile, getPublicProfile, setFollow } from "./account.js";
 import { clearSessionCookie, loadSession, registerAuth } from "./auth.js";
 import { content } from "./content.js";
 import { createPool, one, readTransaction, writeTransaction } from "./db.js";
 import { AppError, requireObject } from "./model.js";
+import { getStoryContext } from "./story-context.js";
 
-const actions = { ...content, bootstrap, deleteAccount, ensureProfile };
-const publicActions = new Set(["bootstrap", "getStoryComments"]);
+const actions = { ...content, bootstrap, deleteAccount, ensureProfile, getPublicProfile, getStoryContext, setFollow };
+const publicActions = new Set(["bootstrap", "getStoryComments", "getPublicProfile", "getStoryContext"]);
 const statusByCode = {
   "invalid-argument": 400,
   unauthenticated: 401,

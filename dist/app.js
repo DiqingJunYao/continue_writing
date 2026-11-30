@@ -79,6 +79,8 @@ import {
   let replyTargetId = null;
   let inboxFilter = "all";
   let profileFilter = "stories";
+  let publicProfileView = null;
+  let storyContext = null;
   let expandedReplyThreads = new Set();
   let commentCursorByStory = new Map();
   let commentLoadInFlight = new Map();
@@ -93,6 +95,7 @@ import {
   let mutationInFlight = false;
   let suspendedEditor = null;
   let inboxReadUpdateInFlight = false;
+  let inboxRefreshInFlight = false;
 
   const main = document.getElementById("main-content");
   const header = document.getElementById("site-header");
@@ -186,7 +189,8 @@ import {
 
   function userById(id) {
     return (
-      data.users.find((user) => user.id === id) || {
+      data.users.find((user) => user.id === id) ||
+      storyContext?.data?.users.find((user) => user.id === id) || {
         id: "unknown",
         name: "Former member",
         handle: "",
@@ -198,7 +202,20 @@ import {
   }
 
   function storyById(id) {
-    return data.stories.find((story) => story.id === id);
+    return data.stories.find((story) => story.id === id)
+      || storyContext?.data?.stories.find((story) => story.id === id);
+  }
+
+  function storyTreeEntries() {
+    if (!storyContext?.data) return data.stories;
+    if (!storyContext.tree) {
+      const knownIds = new Set(data.stories.map((story) => story.id));
+      storyContext.tree = [
+        ...data.stories,
+        ...storyContext.data.stories.filter((story) => !knownIds.has(story.id)),
+      ];
+    }
+    return storyContext.tree;
   }
 
   function currentUser() {
@@ -209,6 +226,22 @@ import {
 
   function avatar(user, size = "") {
     return `<span class="avatar ${size ? `avatar-${size}` : ""}" data-tone="${escapeHTML(user.tone || "green")}" aria-hidden="true">${escapeHTML(user.initials)}</span>`;
+  }
+
+  function renderAuthorLink(authorId, content = escapeHTML(userById(authorId).name), className = "") {
+    const href = authorProfileHref(authorId);
+    return href
+      ? `<a class="author-profile-link ${className}" href="${href}">${content}</a>`
+      : `<span class="${className}">${content}</span>`;
+  }
+
+  function renderAuthorLine(authorId, metadata, size = "") {
+    const author = userById(authorId);
+    return renderAuthorLink(
+      authorId,
+      `${avatar(author, size)}<span class="author-copy"><strong>${escapeHTML(author.name)}</strong><span>${escapeHTML(metadata)}</span></span>`,
+      "author-line",
+    );
   }
 
   function visibleStories() {
@@ -234,12 +267,18 @@ import {
     return storyId ? `#story/${storyId}` : "#story";
   }
 
+  function authorProfileHref(authorId) {
+    return typeof authorId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(authorId)
+      ? `#profile/${authorId}`
+      : null;
+  }
+
   function homeHref() {
     return storyHref(homeStoryId());
   }
 
   function childrenOf(storyId, includeDrafts = false) {
-    return data.stories.filter(
+    return storyTreeEntries().filter(
       (story) =>
         story.parentId === storyId &&
         (includeDrafts || story.status !== "draft"),
@@ -248,7 +287,7 @@ import {
 
   function siblingsOf(story) {
     if (!story.parentId) return [story];
-    return data.stories.filter(
+    return storyTreeEntries().filter(
       (candidate) =>
         candidate.parentId === story.parentId && candidate.status !== "draft",
     );
@@ -335,7 +374,8 @@ import {
     if (parts[0] === "write") return { name: "write", mode: "start" };
     if (parts[0] === "edit")
       return { name: "write", mode: "edit", storyId: parts[1] };
-    if (parts[0] === "profile") return { name: "profile" };
+    if (parts[0] === "profile")
+      return parts[1] ? { name: "author", userId: parts[1] } : { name: "profile" };
     if (parts[0] === "inbox") return { name: "inbox" };
     if (parts[0] === "admin") return { name: "admin" };
     return { name: "reader", storyId: null };
@@ -443,6 +483,8 @@ import {
   function setSession(userId) {
     if (session.userId === userId) return;
     session = { userId };
+    publicProfileView = null;
+    storyContext = null;
     data.comments = [];
     commentCursorByStory.clear();
     commentLoadInFlight.clear();
@@ -457,12 +499,19 @@ import {
     try {
       const payload = await callBackend("bootstrap");
       if (revision !== refreshRevision) return false;
+      const nextData = normalizeBootstrap(payload);
+      const oldContext = storyContext;
+      const activeStoryId = getRoute().storyId;
+      const refreshContext = oldContext?.data && oldContext.storyId === activeStoryId
+        && !nextData.stories.some((story) => story.id === activeStoryId);
+      const focused = refreshContext ? await fetchStoryContext(activeStoryId) : null;
+      if (revision !== refreshRevision) return false;
       setSession(payload.currentUser?.id || null);
+      if (getRoute().storyId === activeStoryId) storyContext = focused;
       const cachedComments = data.comments;
       const cachedUsers = data.users;
-      const nextData = normalizeBootstrap(payload);
       const activeStoryIds = new Set(
-        nextData.stories
+        [...nextData.stories, ...(storyContext?.data?.stories || [])]
           .filter((story) => story.status === "active")
           .map((story) => story.id),
       );
@@ -766,15 +815,53 @@ import {
     });
   }
 
+  async function fetchStoryContext(storyId, view = { storyId, data: null, error: null }) {
+    try {
+      view.data = normalizeBootstrap(await callBackend("getStoryContext", { storyId }));
+    } catch (error) {
+      view.error = error;
+    }
+    return view;
+  }
+
+  async function loadStoryContext(storyId) {
+    const view = { storyId, data: null, error: null };
+    storyContext = view;
+    await fetchStoryContext(storyId, view);
+    const route = getRoute();
+    if (storyContext === view && route.storyId === storyId) renderApp();
+  }
+
+  function ensureStoryContext(route) {
+    if (!route.storyId || data.stories.some((story) => story.id === route.storyId)) {
+      storyContext = null;
+      return true;
+    }
+    if (storyContext?.storyId !== route.storyId) void loadStoryContext(route.storyId);
+    if (storyContext?.data) return true;
+    if (storyContext?.error) {
+      main.innerHTML = `<div class="empty-state"><h1>Chapter unavailable</h1>
+        <p>${escapeHTML(backendMessage(storyContext.error))}</p>
+        <a href="${homeHref()}" class="button button-secondary">Explore stories</a></div>`;
+    } else {
+      main.innerHTML = '<div class="empty-state" role="status">Loading chapter…</div>';
+    }
+    return false;
+  }
+
   function renderApp() {
     if (!backendReady) {
       renderBackendState();
       return;
     }
     const route = getRoute();
+    if (route.name !== "author") publicProfileView = null;
     renderHeader(route);
     renderFooter();
     footer.hidden = false;
+
+    if ((route.name === "reader" || route.name === "write") && !ensureStoryContext(route)) return;
+    if (route.name !== "reader" && route.name !== "write") storyContext = null;
 
     if (route.name === "reader") {
       renderReader(route.storyId);
@@ -782,6 +869,8 @@ import {
       renderWriter(route);
     } else if (route.name === "profile") {
       renderProfile();
+    } else if (route.name === "author") {
+      renderPublicProfile(route.userId);
     } else if (route.name === "inbox") {
       renderInbox();
     } else if (route.name === "admin") {
@@ -791,7 +880,8 @@ import {
     document.title =
       route.name === "reader"
         ? "Branchline — Every story can become many"
-        : `${route.name.charAt(0).toUpperCase() + route.name.slice(1)} — Branchline`;
+        : route.name === "author" ? "Writer profile — Branchline"
+          : `${route.name.charAt(0).toUpperCase() + route.name.slice(1)} — Branchline`;
   }
 
   function renderLineage(story) {
@@ -858,14 +948,12 @@ import {
           ${children
             .map(
               (child) => `
-            <li class="mini-branch-item">
-              <button class="mini-branch-button ${child.id === selectedId ? "selected" : ""}" type="button" data-select-child="${child.id}" data-parent-id="${story.id}">
-                <span class="mini-branch-dot"></span>
-                <span class="mini-branch-copy">
-                  <strong>${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</strong>
-                  <span>${child.status === "active" ? `${escapeHTML(userById(child.authorId).name)} · ${child.likes} likes` : "Content unavailable · branch preserved"}</span>
-                </span>
-              </button>
+            <li class="mini-branch-item mini-branch-button profile-link-card ${child.id === selectedId ? "selected" : ""}">
+              <span class="mini-branch-dot"></span>
+              <div class="mini-branch-copy">
+                <strong><button class="profile-link-card-control" type="button" data-select-child="${child.id}" data-parent-id="${story.id}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
+                <span>${child.status === "active" ? `${renderAuthorLink(child.authorId)} · ${child.likes} likes` : "Content unavailable · branch preserved"}</span>
+              </div>
             </li>
           `,
             )
@@ -906,7 +994,6 @@ import {
     const siblings = siblingsOf(story);
     const siblingIndex = siblings.findIndex((item) => item.id === story.id);
     const level = getLevel(story);
-    const author = userById(story.authorId);
     const children = childrenOf(story.id);
     const user = currentUser();
     const isLiked = Boolean(user && story.likedBy.includes(user.id));
@@ -939,10 +1026,7 @@ import {
             ? `
           <div class="story-card-content">
             <div class="story-topline">
-              <div class="author-line">
-                ${avatar(author)}
-                <div class="author-copy"><strong>${escapeHTML(author.name)}</strong><span>${escapeHTML(formatDate(story.createdAt))} · ${escapeHTML(story.genre)}</span></div>
-              </div>
+              ${renderAuthorLine(story.authorId, `${formatDate(story.createdAt)} · ${story.genre}`)}
               <button class="report-button" type="button" data-action="report-story" data-story-id="${story.id}" aria-label="Report this chapter">${icon("flag")}<span>Report</span></button>
             </div>
             <h2 class="story-title" id="story-title">${escapeHTML(story.title)}</h2>
@@ -988,12 +1072,12 @@ import {
           ? story.body.split(/\n\s*\n/)[0]
           : "This root chapter is currently unavailable, but its story tree remains accessible.";
         return `
-        <article class="root-card" tabindex="0" role="link" data-story-id="${story.id}" aria-label="Read ${escapeHTML(isActive ? story.title : "this unavailable story")}">
+        <article class="root-card profile-link-card">
           <span class="root-card-top"><span>${isActive ? escapeHTML(story.genre) : "Unavailable"}</span><span>${isActive ? `${story.likes.toLocaleString()} likes` : "Path preserved"}</span></span>
-          <h3>${escapeHTML(isActive ? story.title : story.status === "reported" ? "Reported story" : "Deleted story")}</h3>
+          <h3><a class="profile-link-card-control" href="${storyHref(story.id)}">${escapeHTML(isActive ? story.title : story.status === "reported" ? "Reported story" : "Deleted story")}</a></h3>
           <p>${escapeHTML(bodyPreview)}</p>
           <span class="root-card-footer">
-            <span class="root-author">${isActive ? `${avatar(author, "sm")} ${escapeHTML(author.name)}` : `${icon("branch")} Content unavailable`}</span>
+            ${isActive ? renderAuthorLink(story.authorId, `${avatar(author, "sm")} ${escapeHTML(author.name)}`, "root-author") : `<span class="root-author">${icon("branch")} Content unavailable</span>`}
             <span class="branch-stat">${descendantCount(story.id)} branches</span>
           </span>
         </article>
@@ -1226,16 +1310,15 @@ import {
       body: `<div class="branch-picker-list">
         ${children
           .map((child, index) => {
-            const author = userById(child.authorId);
             return `
-            <button class="branch-option ${child.id === selected ? "selected" : ""}" type="button" data-choose-branch="${child.id}" data-parent-id="${storyId}">
+            <div class="branch-option profile-link-card ${child.id === selected ? "selected" : ""}">
               <span class="branch-number">${index + 1}</span>
-              <span class="branch-option-copy">
-                <strong>${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</strong>
-                <span>${child.status === "active" ? `by ${escapeHTML(author.name)} · ${child.likes} likes · ${commentCount(child.id)} comments` : "Content unavailable · branch preserved"}</span>
-              </span>
+              <div class="branch-option-copy">
+                <strong><button class="profile-link-card-control" type="button" data-choose-branch="${child.id}" data-parent-id="${storyId}">${escapeHTML(child.status === "active" ? child.title : child.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong>
+                <span>${child.status === "active" ? `by ${renderAuthorLink(child.authorId)} · ${child.likes} likes · ${commentCount(child.id)} comments` : "Content unavailable · branch preserved"}</span>
+              </div>
               ${icon("chevronRight")}
-            </button>
+            </div>
           `;
           })
           .join("")}
@@ -1362,10 +1445,12 @@ import {
     const replyToUser = replyTo ? userById(replyTo.authorId) : null;
     return `
       <div class="comment-row ${deleted ? "deleted-comment" : ""}" data-comment-id="${comment.id}">
-        ${avatar(author, "sm")}
         <div class="comment-content">
-          <div class="comment-meta"><strong>${escapeHTML(author.name)}</strong><span>${escapeHTML(formatDate(comment.createdAt))}</span></div>
-          <p class="comment-text">${deleted ? "This comment was removed with its author's account." : `${isReply && replyToUser ? `<span class="replying-to">@${escapeHTML(replyToUser.name.split(" ")[0])}</span> ` : ""}${escapeHTML(comment.text)}`}</p>
+          <div class="comment-meta">
+            ${renderAuthorLink(comment.authorId, `${avatar(author, "sm")}<strong>${escapeHTML(author.name)}</strong>`, "comment-author")}
+            <span class="comment-time">${escapeHTML(formatDate(comment.createdAt))}</span>
+          </div>
+          <p class="comment-text">${deleted ? "This comment was removed with its author's account." : `${isReply && replyToUser ? `${renderAuthorLink(replyTo.authorId, `@${escapeHTML(replyToUser.name.split(" ")[0])}`, "replying-to")} ` : ""}${escapeHTML(comment.text)}`}</p>
           ${
             deleted
               ? ""
@@ -1829,7 +1914,7 @@ import {
                 parentStory.status === "active"
                   ? `
                 <div class="reference-scroll">
-                  <div class="author-line">${avatar(userById(parentStory.authorId), "sm")}<div class="author-copy"><strong>${escapeHTML(userById(parentStory.authorId).name)}</strong><span>${escapeHTML(formatDate(parentStory.createdAt))}</span></div></div>
+                  ${renderAuthorLine(parentStory.authorId, formatDate(parentStory.createdAt), "sm")}
                   <h3>${escapeHTML(parentStory.title)}</h3>
                   <div class="reference-story-body">${renderParagraphs(parentStory.body)}</div>
                 </div>
@@ -2038,7 +2123,7 @@ import {
             <div class="story-list-main">
               <div class="story-list-tags"><span class="status-badge ${story.status}">${formatStatus(story.status)}</span> <span class="level-tag">Level ${level}</span> <span class="genre-tag">${showPrivateMetadata ? escapeHTML(story.genre) : "Unavailable"}</span></div>
               <h3 style="margin:8px 0 0;font-family:var(--serif);font-size:1.25rem;letter-spacing:-.025em">${showPrivateMetadata ? escapeHTML(story.title) : story.status === "reported" ? "Reported chapter" : "Deleted chapter"}</h3>
-              <p>${parent ? `Continues “${escapeHTML(parentLabel)}”` : "Root story"}</p>
+              <p>${parent ? `Continues “${escapeHTML(parentLabel)}”` : "Root story"}${!isOwner && story.status === "active" ? ` · by ${renderAuthorLink(story.authorId)}` : ""}</p>
               <div class="story-list-meta">
                 <span>${icon("heart")} ${story.likes} likes</span>
                 <span>${icon("message")} ${commentCount(story.id)} comments</span>
@@ -2115,6 +2200,125 @@ import {
         </div>
       </div>
     `;
+  }
+
+  async function loadPublicProfile(userId, append = false) {
+    if (!append) {
+      publicProfileView = { userId, payload: null, error: null, loading: false };
+    }
+    const view = publicProfileView;
+    if (!view || view.userId !== userId || view.loading) return;
+    const cursor = append ? view.payload?.nextCursor : null;
+    if (append && !cursor) return;
+
+    view.loading = true;
+    view.error = null;
+    renderPublicProfile(userId);
+    const previousCount = view.payload?.stories.length || 0;
+    const followAtStart = view.followResult;
+    try {
+      const payload = await callBackend("getPublicProfile", { userId, cursor });
+      if (append) payload.stories = [...view.payload.stories, ...payload.stories];
+      if (view.followResult !== followAtStart) Object.assign(payload, view.followResult);
+      view.payload = payload;
+    } catch (error) {
+      view.error = error;
+    } finally {
+      view.loading = false;
+      const route = getRoute();
+      if (publicProfileView === view && route.name === "author" && route.userId === userId) {
+        renderPublicProfile(userId);
+        if (append) {
+          const nextLink = view.error
+            ? main.querySelector('[data-action="load-author-chapters"]')
+            : main.querySelectorAll(".public-chapter-link")[previousCount];
+          nextLink?.focus({ preventScroll: Boolean(view.error) });
+        }
+      }
+    }
+  }
+
+  function renderPublicProfile(userId) {
+    if (publicProfileView?.userId !== userId) {
+      void loadPublicProfile(userId);
+      return;
+    }
+    const { payload, error, loading } = publicProfileView;
+    if (!payload) {
+      main.innerHTML = error
+        ? `<div class="empty-state"><h1>Writer profile unavailable</h1>
+          <p>${escapeHTML(backendMessage(error))}</p>
+          ${error.code === "not-found" ? "" : '<button class="button button-secondary" type="button" data-action="retry-author">Try again</button>'}
+          <a class="back-link" href="${homeHref()}">Explore stories</a></div>`
+        : '<div class="empty-state" role="status">Loading writer profile…</div>';
+      return;
+    }
+
+    const { profile, stories, followersCount, isFollowing, nextCursor } = payload;
+    const isOwnProfile = session.userId === profile.id;
+    main.innerHTML = `
+      <div class="standard-page">
+        <section class="page-hero profile-hero" aria-labelledby="writer-title">
+          <div class="page-hero-inner">
+            <h1 class="page-title" id="writer-title">${escapeHTML(profile.name)}</h1>
+          </div>
+        </section>
+        <div class="page-content">
+          <section class="profile-card public-profile-card" aria-label="Writer introduction">
+            ${avatar(profile, "lg")}
+            <div class="profile-info">
+              <p class="public-profile-handle">${escapeHTML(profile.handle)}</p>
+              ${profile.bio ? `<p>${escapeHTML(profile.bio)}</p>` : ""}
+              <p class="public-profile-followers" aria-live="polite">${followersCount.toLocaleString()} ${followersCount === 1 ? "follower" : "followers"}</p>
+            </div>
+            ${isOwnProfile
+              ? '<a class="button button-secondary" href="#profile">Manage my stories</a>'
+              : `<button class="button ${isFollowing ? "button-secondary" : "button-primary"}" type="button" data-action="toggle-follow">${isFollowing ? "Unfollow" : "Follow"}</button>`}
+          </section>
+          <section aria-labelledby="writer-chapters">
+            <div class="content-toolbar"><h2 id="writer-chapters">Published chapters</h2></div>
+            ${stories.length ? `<ul class="story-list" aria-busy="${loading}">
+              ${stories.map((story) => `
+                <li class="story-list-card public-chapter-card" data-status="active">
+                  <span class="story-list-accent"></span>
+                  <div class="story-list-main">
+                    <div class="story-list-tags"><span class="level-tag">Level ${Number(story.level)}</span><span class="genre-tag">${escapeHTML(story.genre)}</span></div>
+                    <h3><a class="public-chapter-link" href="${storyHref(story.id)}">${escapeHTML(story.title)}</a></h3>
+                    ${story.deck ? `<p>${escapeHTML(story.deck)}</p>` : ""}
+                    <div class="story-list-meta">
+                      <span>${icon("clock")} <time datetime="${escapeHTML(story.createdAt)}">${escapeHTML(formatDate(story.createdAt))}</time></span>
+                      <span>${icon("heart")} ${Number(story.likes || 0)} likes</span>
+                      <span>${icon("message")} ${Number(story.commentCount || 0)} comments</span>
+                    </div>
+                  </div>
+                </li>
+              `).join("")}
+            </ul>` : '<div class="empty-state"><p>This writer has no published chapters yet.</p></div>'}
+            ${error ? `<p role="status">${escapeHTML(backendMessage(error, "More chapters could not be loaded."))}</p>` : ""}
+            ${nextCursor ? `<button class="button button-secondary author-load-more" type="button" data-action="load-author-chapters" ${loading ? "disabled" : ""}>${loading ? "Loading…" : error ? "Try again" : "Load more chapters"}</button>` : ""}
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  async function setAuthorFollow(userId, following) {
+    const route = getRoute();
+    if (route.name !== "author" || route.userId !== userId || !currentUser() || session.userId === userId) return;
+    const viewer = session.userId;
+    const result = await runMutation("setFollow", { userId, following }, { refresh: false });
+    if (!result || session.userId !== viewer) return;
+    const currentRoute = getRoute();
+    if (currentRoute.name !== "author" || currentRoute.userId !== userId) return;
+    if (publicProfileView?.userId === userId) {
+      publicProfileView.followResult = result;
+      if (publicProfileView.payload) {
+        Object.assign(publicProfileView.payload, result);
+        renderPublicProfile(userId);
+        main.querySelector('[data-action="toggle-follow"]')?.focus({ preventScroll: true });
+      }
+    }
+    showToast(result.isFollowing ? "Writer followed." : "Writer unfollowed.");
   }
 
   function confirmDeleteStory(storyId) {
@@ -2233,6 +2437,7 @@ import {
   }
 
   function notificationLabel(notification) {
+    if (notification.type === "follow") return "started following you";
     if (notification.type === "continuation") return "continued your chapter";
     if (notification.type === "reply") return "replied to your comment";
     if (notification.type === "comment") return "commented on your chapter";
@@ -2262,11 +2467,21 @@ import {
           const actor = userById(notification.actorId);
           const story = storyById(notification.storyId);
           const storyIsAvailable = story?.status === "active";
+          const isFollow = notification.type === "follow";
+          const href = isFollow
+            ? authorProfileHref(notification.actorId)
+            : notification.storyId && storyHref(notification.storyId);
+          const actorName = `<strong>${escapeHTML(actor.name)}</strong>`;
+          const description = `${notificationLabel(notification)}${story ? ` in <strong>“${storyIsAvailable ? escapeHTML(story.title) : "an unavailable chapter"}”</strong>` : ""}`;
+          const targetText = isFollow ? `${actorName} ${description}` : description;
+          const target = href
+            ? `<a class="notification-link profile-link-card-control" href="${href}" data-notification-id="${notification.id}">${targetText}</a>`
+            : targetText;
           return `
-          <li class="notification-item ${notification.read ? "" : "unread"}" data-notification-id="${notification.id}" data-story-id="${notification.storyId}" tabindex="0" role="link">
+          <li class="notification-item profile-link-card ${notification.read ? "" : "unread"}">
             ${avatar(actor)}
             <div class="notification-copy">
-              <p><strong>${escapeHTML(actor.name)}</strong> ${notificationLabel(notification)}${story ? ` in <strong>“${storyIsAvailable ? escapeHTML(story.title) : "an unavailable chapter"}”</strong>` : ""}.</p>
+              <p>${isFollow ? "" : `${renderAuthorLink(notification.actorId, actorName)} `}${target}.</p>
               ${notification.quote && storyIsAvailable ? `<p class="notification-quote">“${escapeHTML(notification.quote)}”</p>` : ""}
             </div>
             <span class="notification-time">${escapeHTML(formatDate(notification.createdAt))}</span>
@@ -2282,7 +2497,7 @@ import {
     if (!user) {
       renderAuthWall(
         "Your inbox is waiting.",
-        "Sign in to see replies, new continuations, comments, and likes.",
+        "Sign in to see replies, new continuations, comments, likes, and follows.",
       );
       return;
     }
@@ -2297,6 +2512,7 @@ import {
       like: userNotifications.filter(
         (item) => item.type === "like" || item.type === "comment_like",
       ).length,
+      follow: userNotifications.filter((item) => item.type === "follow").length,
     };
     const filterButton = (id, label) =>
       `<button class="inbox-filter ${inboxFilter === id ? "active" : ""}" type="button" data-inbox-filter="${id}" aria-pressed="${inboxFilter === id}"><span>${label}</span><span>${counts[id]}</span></button>`;
@@ -2316,16 +2532,17 @@ import {
               ${filterButton("continuation", "Continuations")}
               ${filterButton("reply", "Replies")}
               ${filterButton("like", "Likes")}
+              ${filterButton("follow", "Follows")}
             </aside>
             <section class="inbox-main">
-              <div class="inbox-main-header"><h2>${{ all: "All activity", unread: "Unread", continuation: "Continuations", reply: "Replies", like: "Likes" }[inboxFilter] || "Activity"}</h2><span class="status-badge active">${filteredNotifications().length} items</span></div>
+              <div class="inbox-main-header"><h2>${{ all: "All activity", unread: "Unread", continuation: "Continuations", reply: "Replies", like: "Likes", follow: "Follows" }[inboxFilter] || "Activity"}</h2><span class="status-badge active">${filteredNotifications().length} items</span></div>
               <div id="notification-list">${renderNotificationList()}</div>
             </section>
           </div>
         </div>
       </div>
     `;
-    if (counts.unread && !inboxReadUpdateInFlight) {
+    if (counts.unread && !inboxReadUpdateInFlight && !inboxRefreshInFlight) {
       inboxReadUpdateInFlight = true;
       queueMicrotask(async () => {
         const result = await runMutation("markNotificationsRead");
@@ -2337,17 +2554,30 @@ import {
     }
   }
 
-  async function openNotification(notificationId) {
+  async function refreshInboxForVisit() {
+    const viewerId = currentUser()?.id;
+    if (!viewerId || inboxRefreshInFlight || mutationInFlight) return;
+    inboxRefreshInFlight = true;
+    try {
+      await refreshSharedData({ render: false });
+    } finally {
+      inboxRefreshInFlight = false;
+      if (getRoute().name === "inbox" && backendReady) renderApp();
+    }
+  }
+
+  async function openNotification(notificationId, href) {
     const user = currentUser();
     const notification = data.notifications.find(
       (item) => item.id === notificationId && item.recipientId === user?.id,
     );
     if (!notification) return;
+    routeTo(href);
+    if (notification.read || inboxReadUpdateInFlight) return;
     const result = await runMutation("markNotificationsRead", {
       notificationIds: [notificationId],
     });
-    if (!result) return;
-    routeTo(`story/${notification.storyId}`);
+    if (result) renderHeader(getRoute());
   }
 
   async function markAllNotificationsRead() {
@@ -2394,7 +2624,7 @@ import {
           return `
           <li class="admin-row">
             <div class="admin-story-cell"><strong>${escapeHTML(story.title)}</strong><span>${story.id} · Level ${getLevel(story)} · Updated ${escapeHTML(formatDate(story.updatedAt))}</span></div>
-            <div class="admin-author">${avatar(author, "sm")}<span>${escapeHTML(author.name)}</span></div>
+            ${renderAuthorLink(story.authorId, `${avatar(author, "sm")}<span>${escapeHTML(author.name)}</span>`, "admin-author")}
             <span class="status-badge ${story.status}">${formatStatus(story.status)}</span>
             <span class="report-count" aria-label="${story.reportCount} reports">${story.reportCount}</span>
             <div class="admin-actions">
@@ -2476,7 +2706,6 @@ import {
   function inspectStory(storyId) {
     const story = storyById(storyId);
     if (!story || currentUser()?.role !== "admin") return;
-    const author = userById(story.authorId);
     const restorable =
       (story.status === "reported" || story.status === "deleted") &&
       story.deletionSource !== "account";
@@ -2487,7 +2716,7 @@ import {
       body: `
         <div class="inspection-story"><h3>${escapeHTML(story.title)}</h3><p>${escapeHTML(story.body || (story.deletionSource === "account" ? "Content permanently erased with the author's account." : "No content available."))}</p></div>
         <div class="metadata-grid">
-          <div class="metadata-item"><span>Author</span><strong>${escapeHTML(author.name)}</strong></div>
+          <div class="metadata-item"><span>Author</span><strong>${renderAuthorLink(story.authorId)}</strong></div>
           <div class="metadata-item"><span>Reports</span><strong>${story.reportCount} distinct reports</strong></div>
           <div class="metadata-item"><span>Tree position</span><strong>Level ${getLevel(story)} · ${childrenOf(story.id).length} direct children</strong></div>
           <div class="metadata-item"><span>Last updated</span><strong>${escapeHTML(formatDate(story.updatedAt))}</strong></div>
@@ -2572,11 +2801,9 @@ import {
       ? matches
           .map(
             (story) => `
-      <li>
-        <button class="search-result-button" type="button" data-story-id="${story.id}">
-          <span class="search-result-copy"><strong>${escapeHTML(story.status === "active" ? story.title : story.status === "reported" ? "Reported chapter" : "Deleted chapter")}</strong><span>${story.status === "active" ? `${escapeHTML(userById(story.authorId).name)} · ${escapeHTML(story.genre)}` : "Content unavailable · branch preserved"}</span></span>
-          <span class="level-tag">Level ${getLevel(story)}</span>
-        </button>
+      <li class="search-result-button profile-link-card">
+        <div class="search-result-copy"><strong><button class="profile-link-card-control" type="button" data-story-id="${story.id}">${escapeHTML(story.status === "active" ? story.title : story.status === "reported" ? "Reported chapter" : "Deleted chapter")}</button></strong><span>${story.status === "active" ? `${renderAuthorLink(story.authorId)} · ${escapeHTML(story.genre)}` : "Content unavailable · branch preserved"}</span></div>
+        <span class="level-tag">Level ${getLevel(story)}</span>
       </li>
     `,
           )
@@ -2708,10 +2935,11 @@ import {
       return;
     }
 
-    const notification = event.target.closest("[data-notification-id]");
+    const notification = event.target.closest("a[data-notification-id]");
     if (notification) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
-      openNotification(notification.dataset.notificationId);
+      openNotification(notification.dataset.notificationId, notification.hash);
       return;
     }
 
@@ -2761,6 +2989,23 @@ import {
           break;
         case "open-inbox":
           routeTo("inbox");
+          break;
+        case "toggle-follow": {
+          const view = publicProfileView;
+          if (view?.payload) {
+            const following = !view.payload.isFollowing;
+            requireAuth(
+              () => setAuthorFollow(view.userId, following),
+              "Sign in to follow this writer.",
+            );
+          }
+          break;
+        }
+        case "load-author-chapters":
+          if (getRoute().name === "author") void loadPublicProfile(getRoute().userId, true);
+          break;
+        case "retry-author":
+          if (getRoute().name === "author") void loadPublicProfile(getRoute().userId);
           break;
         case "search":
           openSearch();
@@ -2869,9 +3114,7 @@ import {
       return;
     }
 
-    const storyTarget = event.target.closest(
-      '[role="link"][data-story-id], button[data-story-id]:not([data-action])',
-    );
+    const storyTarget = event.target.closest("button[data-story-id]:not([data-action])");
     if (storyTarget) {
       event.preventDefault();
       closeAppDialog();
@@ -2948,23 +3191,6 @@ import {
   });
 
   document.addEventListener("keydown", (event) => {
-    const notification = event.target.closest?.("[data-notification-id]");
-    const storyLink = event.target.closest?.('[role="link"][data-story-id]');
-    if (
-      (notification || storyLink) &&
-      (event.key === "Enter" || event.key === " ")
-    ) {
-      event.preventDefault();
-      event.target
-        .closest(
-          notification
-            ? "[data-notification-id]"
-            : '[role="link"][data-story-id]',
-        )
-        ?.click();
-      return;
-    }
-
     const activeProfileTab = event.target.closest?.(
       '[role="tab"][data-profile-filter]',
     );
@@ -3040,6 +3266,7 @@ import {
   window.addEventListener("hashchange", () => {
     if (commentsDialog.open) closeComments();
     if (appDialog.open) closeAppDialog();
+    if (getRoute().name === "inbox" && backendReady) void refreshInboxForVisit();
     renderApp();
     window.scrollTo({ top: 0, behavior: "instant" });
     requestAnimationFrame(() => {

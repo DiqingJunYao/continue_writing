@@ -31,9 +31,9 @@ let page;
 let schemaReady = false;
 const browserErrors = [];
 
-async function completeOAuth(provider) {
-  await page.locator(`[data-oauth="${provider}"]`).click();
-  await page.locator('[data-action="user-menu"]').waitFor({ state: "visible", timeout: 20_000 });
+async function completeOAuth(provider, targetPage = page) {
+  await targetPage.locator(`[data-oauth="${provider}"]`).click();
+  await targetPage.locator('[data-action="user-menu"]').waitFor({ state: "visible", timeout: 20_000 });
 }
 
 async function signOutFromUi() {
@@ -96,6 +96,18 @@ try {
   assert.equal(await page.locator('[data-story-nav="right"]:not([disabled])').count(), 0, "independent roots are not alternate versions");
   await assertNoSeriousAccessibilityViolations("guest reader");
 
+  await page.locator("#story-card a.author-line").focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "Nora Vale" }).waitFor();
+  const publishedChapter = page.getByRole("link", { name: title.trim(), exact: true });
+  await publishedChapter.waitFor();
+  await assertNoSeriousAccessibilityViolations("public writer profile");
+  await page.getByRole("button", { name: "Follow", exact: true }).click();
+  await page.locator("#app-dialog[open]").getByText("Sign in to follow this writer.").waitFor();
+  await page.keyboard.press("Escape");
+  await publishedChapter.click();
+  await page.locator("#story-title").filter({ hasText: title.trim() }).waitFor();
+
   await page.locator("#story-card").focus();
   await page.keyboard.press("ArrowDown");
   await page.waitForURL(/#story\/seed_signal$/);
@@ -107,7 +119,10 @@ try {
   await page.locator('[data-action="open-comments"]').click();
   await page.locator("#comments-dialog[open]").waitFor({ state: "visible" });
   assert.match(await page.locator("#comments-dialog").textContent(), /Sign in to join/i);
-  await page.locator('[data-action="close-comments"]').click();
+  await page.locator("#comments-dialog").getByRole("link", { name: "Imani Cross", exact: true }).click();
+  await page.getByRole("heading", { name: "Imani Cross" }).waitFor();
+  await page.goBack();
+  await page.locator("#story-title").filter({ hasText: title.trim() }).waitFor();
 
   await page.locator('[data-action="continue-story"]').first().click();
   await page.locator("#app-dialog[open]").waitFor({ state: "visible" });
@@ -165,6 +180,7 @@ try {
     }));
     throw new Error(`Continuation was not published: ${JSON.stringify({ editorState, diagnostic })}`, { cause: error });
   }
+  const continuationUrl = page.url();
 
   await page.locator('[data-action="like-story"]').click();
   await page.locator('[data-action="like-story"][aria-pressed="true"]').waitFor({ state: "visible", timeout: 20_000 });
@@ -198,6 +214,31 @@ try {
   await page.locator("#app-dialog[open]").waitFor({ state: "visible" });
   await completeOAuth("facebook");
   assert.match(await page.locator("header").textContent(), /My stories/i);
+
+  const recipientContext = await browser.newContext({ reducedMotion: "reduce" });
+  const recipientPage = await recipientContext.newPage();
+  await recipientPage.goto(continuationUrl);
+  await recipientPage.locator('header [data-action="sign-in"]').click();
+  await completeOAuth("google", recipientPage);
+  await recipientPage.locator("#story-card a.author-line").click();
+  await recipientPage.getByRole("link", { name: "Manage my stories" }).waitFor();
+  assert.equal(await recipientPage.locator('[data-action="toggle-follow"]').count(), 0, "writers cannot follow themselves");
+
+  await page.goto(continuationUrl);
+  await page.locator("#story-card a.author-line").click();
+  await page.getByRole("heading", { name: "Browser Google Writer" }).waitFor();
+  await page.getByRole("button", { name: "Follow", exact: true }).click();
+  await page.getByRole("button", { name: "Unfollow", exact: true }).waitFor();
+  assert.equal(await page.locator(".public-profile-followers").textContent(), "1 follower");
+
+  await recipientPage.locator('header [data-action="open-inbox"]').click();
+  const followNotice = recipientPage.getByRole("link", { name: "Browser Facebook Writer started following you" });
+  await followNotice.waitFor();
+  await followNotice.click();
+  await recipientPage.getByRole("heading", { name: "Browser Facebook Writer" }).waitFor();
+  await recipientPage.getByText("This writer has no published chapters yet.").waitFor();
+  await recipientContext.close();
+
   await page.locator('header a[href="#profile"]').click();
   await page.locator('main [data-action="account-data"]').click();
   await page.locator('#app-dialog [data-action="delete-account"]').click();

@@ -94,6 +94,30 @@ export async function migrate(pool) {
       for (const statement of schema.split(";").map((sql) => sql.trim()).filter(Boolean)) {
         await connection.query(statement);
       }
+      const storyColumns = await rows(connection, `
+        SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'notifications'
+          AND COLUMN_NAME IN ('storyId', 'targetStoryId') AND IS_NULLABLE = 'NO'
+      `);
+      if (storyColumns.length) {
+        // User-to-user notifications do not have a story; keep the existing
+        // foreign keys so story notifications retain their deletion behavior.
+        await connection.query(`
+          ALTER TABLE notifications
+            MODIFY storyId VARCHAR(128) NULL,
+            MODIFY targetStoryId VARCHAR(128) NULL
+        `);
+      }
+      const profileIndex = await one(connection, `
+        SELECT 1 AS present FROM INFORMATION_SCHEMA.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stories'
+          AND INDEX_NAME = 'stories_author_published' LIMIT 1
+      `);
+      if (!profileIndex) {
+        await connection.query(`
+          CREATE INDEX stories_author_published ON stories (authorId, status, createdAt, id)
+        `);
+      }
     } finally {
       await one(connection, "SELECT RELEASE_LOCK(?)", [lock]);
     }
